@@ -1,0 +1,156 @@
+use crate::{Image, TextureAtlasLayout, TextureFormatPixelInfo as _};
+use bevy_asset::RenderAssetUsages;
+use bevy_math::{URect, UVec2};
+use guillotiere::{size2, Allocation, AtlasAllocator};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum DynamicTextureAtlasBuilderError {
+    #[error("Couldn't allocate space to add the image requested")]
+    FailedToAllocateSpace,
+    /// Attempted to add a texture to an uninitialized atlas
+    #[error("cannot add texture to uninitialized atlas texture")]
+    UninitializedAtlas,
+    /// Attempted to add an uninitialized texture to an atlas
+    #[error("cannot add uninitialized texture to atlas")]
+    UninitializedSourceTexture,
+}
+
+/// Helper utility to update [`TextureAtlasLayout`] on the fly.
+///
+/// Helpful in cases when texture is created procedurally,
+/// e.g: in a font glyph [`TextureAtlasLayout`], only add the [`Image`] texture for letters to be rendered.
+pub struct DynamicTextureAtlasBuilder {
+    atlas_allocator: AtlasAllocator,
+    padding: u32,
+}
+
+impl DynamicTextureAtlasBuilder {
+    /// Create a new [`DynamicTextureAtlasBuilder`]
+    ///
+    /// # Arguments
+    ///
+    /// * `size` - total size for the atlas
+    /// * `padding` - gap added between textures in the atlas, both in x axis and y axis
+    pub fn new(size: UVec2, padding: u32) -> Self {
+        Self {
+            atlas_allocator: AtlasAllocator::new(to_size2(size)),
+            padding,
+        }
+    }
+
+    /// Grow a CPU-backed 2D atlas without moving any existing rectangles.
+    ///
+    /// The layout and image must belong to this builder. The image must have
+    /// a single layer and mip level, with uncompressed pixels.
+    ///
+    /// # Panics
+    /// Panics if the sizes disagree, either dimension shrinks, or the image
+    /// lacks CPU pixels or has multiple layers or mip levels.
+    pub fn grow(&mut self, layout: &mut TextureAtlasLayout, image: &mut Image, size: UVec2) {
+        assert_eq!(self.atlas_allocator.size(), to_size2(layout.size));
+        assert_eq!(image.size(), layout.size);
+        assert_eq!(image.texture_descriptor.size.depth_or_array_layers, 1);
+        assert_eq!(image.texture_descriptor.mip_level_count, 1);
+        let pixel_size = image.texture_descriptor.format.pixel_size();
+        let old_stride = image.width() as usize * pixel_size;
+        let new_stride = size.x as usize * pixel_size;
+        let pixels = image.data.as_mut().expect("atlas must have CPU pixels");
+        self.atlas_allocator.grow(to_size2(size));
+
+        // Image::resize alone would reinterpret old rows at the new stride.
+        let mut expanded = vec![0; new_stride * size.y as usize];
+        for (src, dst) in pixels
+            .chunks_exact(old_stride)
+            .zip(expanded.chunks_exact_mut(new_stride))
+        {
+            dst[..old_stride].copy_from_slice(src);
+        }
+        *pixels = expanded;
+        image.texture_descriptor.size.width = size.x;
+        image.texture_descriptor.size.height = size.y;
+        layout.size = size;
+    }
+
+    /// Add a new texture to `atlas_layout`.
+    ///
+    /// It is the user's responsibility to pass in the correct [`TextureAtlasLayout`].
+    /// Also, the asset that `atlas_texture_handle` points to must have a usage matching
+    /// [`RenderAssetUsages::MAIN_WORLD`].
+    ///
+    /// # Arguments
+    ///
+    /// * `atlas_layout` - The atlas layout to add the texture to.
+    /// * `texture` - The source texture to add to the atlas.
+    /// * `atlas_texture` - The destination atlas texture to copy the source texture to.
+    pub fn add_texture(
+        &mut self,
+        atlas_layout: &mut TextureAtlasLayout,
+        texture: &Image,
+        atlas_texture: &mut Image,
+    ) -> Result<usize, DynamicTextureAtlasBuilderError> {
+        let allocation = self.atlas_allocator.allocate(size2(
+            (texture.width() + self.padding).try_into().unwrap(),
+            (texture.height() + self.padding).try_into().unwrap(),
+        ));
+        if let Some(allocation) = allocation {
+            assert!(
+                atlas_texture.asset_usage.contains(RenderAssetUsages::MAIN_WORLD),
+                "The atlas_texture image must have the RenderAssetUsages::MAIN_WORLD usage flag set"
+            );
+
+            self.place_texture(atlas_texture, allocation, texture)?;
+            let mut rect: URect = to_rect(allocation.rectangle);
+            rect.max = rect.max.saturating_sub(UVec2::splat(self.padding));
+            Ok(atlas_layout.add_texture(rect))
+        } else {
+            Err(DynamicTextureAtlasBuilderError::FailedToAllocateSpace)
+        }
+    }
+
+    fn place_texture(
+        &mut self,
+        atlas_texture: &mut Image,
+        allocation: Allocation,
+        texture: &Image,
+    ) -> Result<(), DynamicTextureAtlasBuilderError> {
+        let mut rect = allocation.rectangle;
+        rect.max.x -= self.padding as i32;
+        rect.max.y -= self.padding as i32;
+        let atlas_width = atlas_texture.width() as usize;
+        let rect_width = rect.width() as usize;
+        let format_size = atlas_texture.texture_descriptor.format.pixel_size();
+
+        let Some(ref mut atlas_data) = atlas_texture.data else {
+            return Err(DynamicTextureAtlasBuilderError::UninitializedAtlas);
+        };
+        let Some(ref data) = texture.data else {
+            return Err(DynamicTextureAtlasBuilderError::UninitializedSourceTexture);
+        };
+        for (texture_y, bound_y) in (rect.min.y..rect.max.y).map(|i| i as usize).enumerate() {
+            let begin = (bound_y * atlas_width + rect.min.x as usize) * format_size;
+            let end = begin + rect_width * format_size;
+            let texture_begin = texture_y * rect_width * format_size;
+            let texture_end = texture_begin + rect_width * format_size;
+            atlas_data[begin..end].copy_from_slice(&data[texture_begin..texture_end]);
+        }
+        Ok(())
+    }
+}
+
+fn to_rect(rectangle: guillotiere::Rectangle) -> URect {
+    URect {
+        min: UVec2::new(
+            rectangle.min.x.try_into().unwrap(),
+            rectangle.min.y.try_into().unwrap(),
+        ),
+        max: UVec2::new(
+            rectangle.max.x.try_into().unwrap(),
+            rectangle.max.y.try_into().unwrap(),
+        ),
+    }
+}
+
+fn to_size2(vec2: UVec2) -> guillotiere::Size {
+    guillotiere::Size::new(vec2.x as i32, vec2.y as i32)
+}
